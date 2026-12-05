@@ -208,7 +208,7 @@ int sc_main(int argc, char **argv) {
 	bus.isocks[9].bind(ethernet.tsock);
 	bus.isocks[10].bind(display.tsock);
 	bus.isocks[11].bind(sys.tsock);
-	bus.isocks[12].bind(sobel_filter.tsock);
+	bus.isocks[12].bind(mm_filter.tsock);
 
 	// connect interrupt signals/communication
 	plic.target_harts[0] = &core;

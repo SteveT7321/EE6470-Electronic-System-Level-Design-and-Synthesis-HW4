@@ -1,7 +1,6 @@
 #ifndef MM_FILTER_H_
 #define MM_FILTER_H_
 #include <systemc>
-#include <cmath>
 #include <iomanip>
 using namespace sc_core;
 
@@ -10,152 +9,128 @@ using namespace sc_core;
 
 #include "filter_def.h"
 
+// Median + mean filter accelerator, memory mapped on the riscv-vp bus.
 struct MMFilter : public sc_module {
   tlm_utils::simple_target_socket<MMFilter> tsock;
 
-  sc_fifo<unsigned char> i_r;
-  sc_fifo<unsigned char> i_g;
-  sc_fifo<unsigned char> i_b;
-  sc_fifo<int> o_result;
+  sc_fifo<unsigned int> i_pixel;  // {R, G, B, flag}
+  sc_fifo<unsigned int> o_result; // {R, G, B, 0}
+
+  // statistics
+  unsigned long n_write_trans = 0, n_read_trans = 0, n_pixels_in = 0;
 
   SC_HAS_PROCESS(MMFilter);
 
-  MMFilter(sc_module_name n): 
-    sc_module(n), 
-    tsock("t_skt"), 
-    base_offset(0) 
-  {
+  MMFilter(sc_module_name n)
+      : sc_module(n), tsock("t_skt"), i_pixel("i_pixel", WIN * WIN),
+        o_result("o_result", 4) {
     tsock.register_b_transport(this, &MMFilter::blocking_transport);
     SC_THREAD(do_filter);
   }
 
   ~MMFilter() {
-	}
+    std::cout << name() << ": " << n_write_trans << " write transactions ("
+              << n_pixels_in << " pixels), " << n_read_trans
+              << " read transactions" << std::endl;
+  }
 
-  int val[MASK_N];
-  unsigned int base_offset;
-  sc_dt::sc_uint<12> pixel_r[9];
-  sc_dt::sc_uint<12> pixel_g[9];
-  sc_dt::sc_uint<12> pixel_b[9];
-  unsigned char flattened_r;
-  unsigned char flattened_g; 
-  unsigned char flattened_b;
-  sc_dt::sc_uint<12> sum_r;
-	sc_dt::sc_uint<12> sum_g;
-	sc_dt::sc_uint<12> sum_b;
-  sc_dt::sc_uint<8> o_r;
-  sc_dt::sc_uint<8> o_g;
-  sc_dt::sc_uint<8> o_b;
+  void do_filter() {
+    // Data buffers kept between two output pixels of the same row
+    unsigned char win[3][WIN][WIN] = {};       // 5x5 window [ch][row][col]
+    unsigned char med[3][MASK_Y][MASK_X] = {}; // 3x3 medians [ch][row][col]
+    word w;
+    auto store = [&](int v, int u) {
+      win[0][v][u] = w.uc[0];
+      win[1][v][u] = w.uc[1];
+      win[2][v][u] = w.uc[2];
+    };
 
-
-  void do_filter(){
-    // { wait(CLOCK_PERIOD, SC_NS); }
     while (true) {
-
-      for (unsigned int v = 0; v < MASK_Y; ++v) {
-        for (unsigned int u = 0; u < MASK_X; ++u) {
-          pixel_r[v * 3 + u] = i_r.read();
-          pixel_g[v * 3 + u] = i_g.read();
-          pixel_b[v * 3 + u] = i_b.read();
-        }
-      }
-
-      // 1. Applying "median filter" to each color channel
-      int flattened_r[9],flattened_g[9],flattened_b[9];
-      int k = 0;
-      for (int i = 0; i < 3; i++) {
-          for (int j = 0; j < 3; j++) {
-              flattened_r[k] = pixel_r[i][j];
-              flattened_g[k] = pixel_g[i][j];
-              flattened_b[k] = pixel_b[i][j];
-              k=k+1;
+      w.uint = i_pixel.read();
+      if (w.uc[3]) {
+        // new window: 25 pixels, 9 medians
+        for (int v = 0; v < WIN; ++v)
+          for (int u = 0; u < WIN; ++u) {
+            if (v || u) w.uint = i_pixel.read();
+            store(v, u);
           }
-      }
-      std::sort(flattened_r, flattened_r + 9);
-      std::sort(flattened_g, flattened_g + 9);
-      std::sort(flattened_b, flattened_b + 9);
-
-      unsigned char filtered_r = flattened_r[4];
-      unsigned char filtered_g = flattened_g[4];
-      unsigned char filtered_b = flattened_b[4];
-
-      // 2. Applying "mean filter" to each color channel
-      int sum_r = 0, sum_g = 0, sum_b = 0;
-
-      for (unsigned int v = 0; v < MASK_Y; ++v) {
-        for (unsigned int u = 0; u < MASK_X; ++u) {
-          sum_r += filtered_r * mask[u][v];
-          sum_g += filtered_g * mask[u][v];
-          sum_b += filtered_b * mask[u][v];
+        for (int c = 0; c < 3; ++c)
+          for (int v = 0; v < MASK_Y; ++v)
+            for (int u = 0; u < MASK_X; ++u)
+              med[c][v][u] = median3x3(win[c], v, u);
+      } else {
+        // window moved right: shift buffers, 5 new pixels, 3 new medians
+        for (int c = 0; c < 3; ++c) {
+          for (int v = 0; v < WIN; ++v)
+            for (int u = 0; u < WIN - 1; ++u)
+              win[c][v][u] = win[c][v][u + 1];
+          for (int v = 0; v < MASK_Y; ++v)
+            for (int u = 0; u < MASK_X - 1; ++u)
+              med[c][v][u] = med[c][v][u + 1];
         }
+        for (int v = 0; v < WIN; ++v) {
+          if (v) w.uint = i_pixel.read();
+          store(v, WIN - 1);
+        }
+        for (int c = 0; c < 3; ++c)
+          for (int v = 0; v < MASK_Y; ++v)
+            med[c][v][MASK_X - 1] = median3x3(win[c], v, MASK_X - 1);
       }
 
-      filtered_r = sum_r / 10;
-      filtered_g = sum_g / 10;
-      filtered_b = sum_b / 10;
-
-      sc_dt::sc_uint<32> result = (0, filtered_b, filtered_g, filtered_r);
-      o_result.write(result);
-
-
+      word result;
+      result.uc[0] = mean3x3(med[0]);
+      result.uc[1] = mean3x3(med[1]);
+      result.uc[2] = mean3x3(med[2]);
+      result.uc[3] = 0;
+      wait(FILTER_LATENCY * CLOCK_PERIOD, SC_NS); // computation time
+      o_result.write(result.uint);
     }
   }
 
-  void blocking_transport(tlm::tlm_generic_payload &payload, sc_core::sc_time &delay){
+  void blocking_transport(tlm::tlm_generic_payload &payload,
+                          sc_core::sc_time &delay) {
     wait(delay);
-    // unsigned char *mask_ptr = payload.get_byte_enable_ptr();
-    // auto len = payload.get_data_length();
-    tlm::tlm_command cmd = payload.get_command();
+    delay = SC_ZERO_TIME;
     sc_dt::uint64 addr = payload.get_address();
     unsigned char *data_ptr = payload.get_data_ptr();
+    unsigned int len = payload.get_data_length();
+    word w;
 
-    addr -= base_offset;
-
-
-    // cout << (int)data_ptr[0] << endl;
-    // cout << (int)data_ptr[1] << endl;
-    // cout << (int)data_ptr[2] << endl;
-    word buffer;
-
-    switch (cmd) {
-      case tlm::TLM_READ_COMMAND:
-        // cout << "READ" << endl;
-        switch (addr) {
-          case SOBEL_FILTER_RESULT_ADDR:
-            buffer.uint = o_result.read();
-            break;
-          default:
-            std::cerr << "READ Error! SobelFilter::blocking_transport: address 0x"
-                      << std::setfill('0') << std::setw(8) << std::hex << addr
-                      << std::dec << " is not valid" << std::endl;
-          }
-        data_ptr[0] = buffer.uc[0];
-        data_ptr[1] = buffer.uc[1];
-        data_ptr[2] = buffer.uc[2];
-        data_ptr[3] = buffer.uc[3];
-        break;
-      case tlm::TLM_WRITE_COMMAND:
-        // cout << "WRITE" << endl;
-        switch (addr) {
-          case SOBEL_FILTER_R_ADDR:
-            i_r.write(data_ptr[0]);
-            i_g.write(data_ptr[1]);
-            i_b.write(data_ptr[2]);
-            break;
-          default:
-            std::cerr << "WRITE Error! SobelFilter::blocking_transport: address 0x"
-                      << std::setfill('0') << std::setw(8) << std::hex << addr
-                      << std::dec << " is not valid" << std::endl;
-        }
-        break;
-      case tlm::TLM_IGNORE_COMMAND:
-        payload.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
-        return;
-      default:
-        payload.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+    switch (payload.get_command()) {
+    case tlm::TLM_READ_COMMAND:
+      ++n_read_trans;
+      if (addr != MM_FILTER_RESULT_ADDR || len != 4) {
+        std::cerr << "READ Error! MMFilter: address 0x" << std::hex << addr
+                  << std::dec << " (length " << len << ") is not valid"
+                  << std::endl;
+        payload.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
         return;
       }
-      payload.set_response_status(tlm::TLM_OK_RESPONSE); // Always OK
+      w.uint = o_result.read(); // blocks until the filter has a result
+      for (int i = 0; i < 4; ++i) data_ptr[i] = w.uc[i];
+      break;
+
+    case tlm::TLM_WRITE_COMMAND:
+      ++n_write_trans;
+      if (addr != MM_FILTER_R_ADDR || len == 0 || len % 4 != 0) {
+        std::cerr << "WRITE Error! MMFilter: address 0x" << std::hex << addr
+                  << std::dec << " (length " << len << ") is not valid"
+                  << std::endl;
+        payload.set_response_status(tlm::TLM_ADDRESS_ERROR_RESPONSE);
+        return;
+      }
+      for (unsigned int k = 0; k < len; k += 4) { // one pixel per 4 bytes
+        for (int i = 0; i < 4; ++i) w.uc[i] = data_ptr[k + i];
+        i_pixel.write(w.uint);
+        ++n_pixels_in;
+      }
+      break;
+
+    default:
+      payload.set_response_status(tlm::TLM_GENERIC_ERROR_RESPONSE);
+      return;
+    }
+    payload.set_response_status(tlm::TLM_OK_RESPONSE);
   }
 };
 #endif
