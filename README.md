@@ -13,6 +13,12 @@ riscv-vp/sw/basic-mm/main.cpp                     RISC-V 軟體
 riscv-vp/sw/basic-mm/host_test/                   不用 RISC-V 工具鏈的主機測試
 ```
 
+## 結果圖
+
+RISC-V 程式在 riscv-vp 上把像素送進加速器、再取回結果組成的圖（`make check`，DMA 關；DMA 開的輸出完全相同），與 `reference/mm_reference.py` 逐位元一致。左：輸入（有椒鹽雜訊）；右：輸出；下排是紅框放大。白點被 median 去掉，mean 讓畫面稍微平滑；邊緣一圈略暗是因為影像外補 0（題目定義，參考模型也一樣）。
+
+![lena](images/lena.png)
+
 ## 加速器
 
 演算法同 HW1～HW3：每個通道先做 3×3 median，再對 3×3 個 median 做加權平均（`[[1,1,1],[1,2,1],[1,1,1]]`／10），影像外補 0，一個輸出依賴 5×5 視窗。加速器內部保留視窗：每列第一個像素收 25 個像素，其餘只收新的一行 5 個像素。
