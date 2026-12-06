@@ -1,13 +1,14 @@
 # 2023 EE6470 HW4 — Median and Mean Filter Accelerator on riscv-vp
 
-把 median + mean filter 做成 memory-mapped 加速器 `MMFilter`，掛在課程 riscv-vp 的 `basic-acc` 平台（位址 `0x73000000`），再由 RISC-V 軟體 `sw/basic-mm/main.cpp` 讀圖、把像素送進加速器、取回結果、寫出圖片。
+把 median + mean filter 做成 memory-mapped 加速器 `MMFilter`，掛在 riscv-vp 的 basic 平台（位址 `0x73000000`），再由 RISC-V 軟體 `sw/basic-mm/main.cpp` 讀圖、把像素送進加速器、取回結果、寫出圖片。
 
-本 repo 只放修改過的檔案，要疊到課程提供的 riscv-vp 原始碼上：
+平台建在上游 riscv-vp（agra-uni-bremen/riscv-vp，commit `48b2f58`，和 Final-FFT 同一版）上。本 repo 只放自己的檔案，`setup.sh` 把平台目錄連結進 riscv-vp 再編譯；其他周邊（DMA、terminal…）直接用上游 basic 平台的。
 
 ```
+setup.sh                                          建置 riscv-vp-acc
 riscv-vp/vp/src/platform/basic-acc/MMFilter.h     加速器（TLM target）
-riscv-vp/vp/src/platform/basic-acc/filter_def.h   暫存器位址、median/mean 函式
-riscv-vp/vp/src/platform/basic-acc/main.cpp       平台：把 MMFilter 接到 bus port 12
+riscv-vp/vp/src/platform/basic-acc/filter_def.h   暫存器位址、latency、median/mean 函式
+riscv-vp/vp/src/platform/basic-acc/main.cpp       平台：上游 basic 平台＋MMFilter（改動處標 "HW4"）
 riscv-vp/sw/basic-mm/main.cpp                     RISC-V 軟體
 riscv-vp/sw/basic-mm/host_test/                   不用 RISC-V 工具鏈的主機測試
 ```
@@ -21,7 +22,7 @@ riscv-vp/sw/basic-mm/host_test/                   不用 RISC-V 工具鏈的主�
 | `0x0` | write | 一或多個像素，每個 4 bytes `{R, G, B, flag}`。flag = 1 表示新的 5×5 視窗，flag = 0 表示新的一行。一筆交易可以帶多個像素（DMA burst） |
 | `0x4` | read | 下一個結果 `{R, G, B, 0}`；還沒算完時會等到算完 |
 
-每次運算的延遲是 `filter_def.h` 的 `FILTER_LATENCY`（目前 10 cycles）。**應改成 HW3 Stratus 合成後量到的 latency**，HW3 尚未實跑，所以先用估計值。
+運算延遲以「視窗的一行」為單位：每處理一行要 `FILTER_LATENCY` cycles，新視窗是 5 行（5 × latency），之後每個輸出 1 行。預設 37 cycles，來自 HW3 用 Bambu 合成的 UNROLL_4P 設定（RTL 協同模擬量到：無輸出 35、有輸出 37 cycles，見 HW3 README）；新視窗用 5 × 37 = 185，比實際的 4 × 35 + 37 = 177 多 8 cycles。執行時可用 `--filter-latency N` 改。
 
 ## 軟體
 
@@ -32,16 +33,23 @@ riscv-vp/sw/basic-mm/host_test/                   不用 RISC-V 工具鏈的主�
 
 ## 執行（riscv-vp）
 
+需要的套件和 xPack `riscv-none-elf-gcc` 與 Final-FFT 相同（見 `Final-FFT/part2-riscv-vp/setup.sh`）。
+
 ```
-$ cp -r riscv-vp/vp/src/platform/basic-acc/*  $EE6470/riscv-vp/vp/src/platform/basic-acc/
-$ cp -r riscv-vp/sw/basic-mm                 $EE6470/riscv-vp/sw/
-$ cd $EE6470/riscv-vp/vp/build && cmake .. && make install
-$ cd $EE6470/riscv-vp/sw/basic-mm
-$ make sim            # 不用 DMA
-$ make clean && make sim DMA=1
+$ ./setup.sh                       # clone riscv-vp 到 ./riscv-vp-upstream 並編譯
+$ # 或沿用 Final-FFT 已編好的：RISCV_VP=<Final-FFT>/part2-riscv-vp/riscv-vp ./setup.sh
+$ cd riscv-vp/sw/basic-mm
+$ make check                       # 不用 DMA；VP_BIN=<riscv-vp>/vp/build/bin 可指定 VP 位置
+$ make check DMA=1
 ```
 
-輸出是 `lena_std_noise_out.bmp`，可以用 `python ../../../reference/mm_reference.py check lena_std_short_noise.bmp lena_std_noise_out.bmp` 比對。
+輸出在 `build-dma0/`、`build-dma1/` 的 `lena_std_noise_out.bmp`，`make check` 會用 `reference/mm_reference.py` 逐位元比對。
+
+移植到上游 riscv-vp 時遇到三個問題，都只在本 repo 的檔案裡處理：
+
+- 上游的 `ELFLoader::get_heap_addr()` 取 ELF 的**最後一個** program header 當記憶體結尾；新版 binutils 把空的 `GNU_STACK` 放在最後，heap 會從位址 0 開始，`malloc` 的影像 buffer 蓋掉程式碼。平台 `main.cpp` 改用 `_end` 符號決定 heap 起點。
+- 上游的 ISS 不允許 target 把交易的 delay 調小（`assert(local_delay >= ...)`），所以 `MMFilter` 不再 `wait(delay); delay = 0`。TLM quantum 預設 10 ns，FIFO 阻塞時最多差 1 cycle。
+- xPack GCC 15 的 newlib 需要 `_getentropy`，`main.cpp` 補一個空的實作（程式不用亂數）。
 
 ## 主機測試（不需 RISC-V 工具鏈）
 
@@ -56,8 +64,18 @@ $ make check SYSTEMC_HOME=/path/to/systemc
 
 | 項目 | 狀態 |
 |---|---|
-| 主機測試，DMA 關／開 | **已實跑**（SystemC 2.3.4）：兩種模式輸出都與參考模型逐位元相同 |
-| 在 riscv-vp 上 `make sim` | **尚未實跑**（沒有 RISC-V 工具鏈和 riscv-vp 建置環境） |
+| 主機測試，DMA 關／開 | **已實跑**（SystemC 2.3.4；2026-12-06 在 Ubuntu 用 SystemC 2.3.3 重跑）：兩種模式輸出都與 golden 相同 |
+| riscv-vp `make check`，DMA 關／開 | **已實跑**（Ubuntu 20.04，xPack GCC 15.2，riscv-vp `48b2f58`）：兩種模式輸出都與 `mm_reference.py` 逐位元相同 |
+
+riscv-vp 模擬時間（256×256，實跑；包含 RISC-V 讀檔、算像素位址、寫檔，不只是加速器時間）：
+
+| `--filter-latency` | 來源 | CPU 逐字寫入 | DMA burst |
+|---|---|---|---|
+| 37（預設） | Bambu UNROLL_4P | 513.29 ms | 496.61 ms |
+| 71 | Bambu UNROLL | 535.92 ms | 519.24 ms |
+| 942 | Bambu BASE | 1,115.66 ms | 1,098.98 ms |
+
+加速器每張圖要處理 256 × (5 + 255) = 66,560 行；latency 從 37 增加到 71，模擬時間多約 22.6 ms，接近 66,560 × 34 × 10 ns = 22.6 ms，表示加速器運算和 CPU 是串行的（軟體每送一行就阻塞讀結果）。DMA 在三種 latency 下都省約 16.7 ms。
 
 主機測試的交易數（256×256，實跑）：
 
@@ -66,4 +84,4 @@ $ make check SYSTEMC_HOME=/path/to/systemc
 | CPU 逐字寫入 | 398,336 | 332,800 | 65,536 | 332,800 |
 | DMA burst | 132,096（含 DMA 暫存器設定） | 66,560 | 65,536 | 332,800 |
 
-傳入像素 = 256 × (25 + 255 × 5) = 332,800。主機測試的 simulated time（9.88 ms／7.22 ms）只用「每次存取 1 個 bus cycle」的簡化模型，**不是 riscv-vp 的時間**，指令執行時間要在 riscv-vp 上量。DMA 在 riscv-vp 上的好處，是把每 5 次 CPU store 換成 4 次 DMA 暫存器寫入加一次 burst；實際省多少要看 riscv-vp 的 bus 與 DMA 時序。
+傳入像素 = 256 × (25 + 255 × 5) = 332,800。主機測試的 simulated time（27.96 ms／25.29 ms，latency 37）只用「每次存取 1 個 bus cycle」的簡化模型，**不是 riscv-vp 的時間**，指令執行時間要在 riscv-vp 上量。DMA 在 riscv-vp 上的好處，是把每 5 次 CPU store 換成 4 次 DMA 暫存器寫入加一次 burst；實際省多少要看 riscv-vp 的 bus 與 DMA 時序。

@@ -60,6 +60,13 @@ static inline uint32_t mmio_read32(uint32_t addr) {
 }
 #endif
 
+#ifndef HOST_TEST
+// Newer newlib (xPack riscv-none-elf-gcc 15) links _getentropy_r, which needs a
+// _getentropy that riscv-vp's syscall emulation does not provide. Nothing in
+// this program uses random numbers.
+extern "C" int _getentropy(void *, size_t) { return -1; }
+#endif
+
 // MM filter accelerator
 static const uint32_t MMFILTER_BASE = 0x73000000;
 static const uint32_t MMFILTER_IN_ADDR = MMFILTER_BASE + 0x0;     // pixel(s) in

@@ -13,8 +13,10 @@ const int MASK_SUM = 10;
 const int WIN = 5;
 const int mask[MASK_Y][MASK_X] = {{1, 1, 1}, {1, 2, 1}, {1, 1, 1}};
 
-// Latency of one median + mean computation (clock cycles)
-const int FILTER_LATENCY = 10;
+// Default cycles per window column: Bambu UNROLL_4P synthesis of the HW3
+// filter (HW3/bambu, 10 ns clock, RTL co-simulation: 35 cycles for a column
+// without output, 37 with output). Override with --filter-latency.
+const int FILTER_LATENCY = 37;
 
 // MM filter registers (offsets from the filter base address 0x73000000)
 //   MM_FILTER_R_ADDR      write: one or more pixels, 4 bytes each

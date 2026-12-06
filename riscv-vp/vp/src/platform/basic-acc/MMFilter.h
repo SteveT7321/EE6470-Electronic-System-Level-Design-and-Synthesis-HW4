@@ -21,9 +21,13 @@ struct MMFilter : public sc_module {
 
   SC_HAS_PROCESS(MMFilter);
 
-  MMFilter(sc_module_name n)
+  // latency: cycles to process one window column (shift, 5 new pixels,
+  // 3 new medians, mean). A new 5x5 window is 5 columns: 5 * latency.
+  unsigned latency;
+
+  MMFilter(sc_module_name n, unsigned latency = FILTER_LATENCY)
       : sc_module(n), tsock("t_skt"), i_pixel("i_pixel", WIN * WIN),
-        o_result("o_result", 4) {
+        o_result("o_result", 4), latency(latency) {
     tsock.register_b_transport(this, &MMFilter::blocking_transport);
     SC_THREAD(do_filter);
   }
@@ -39,6 +43,7 @@ struct MMFilter : public sc_module {
     unsigned char win[3][WIN][WIN] = {};       // 5x5 window [ch][row][col]
     unsigned char med[3][MASK_Y][MASK_X] = {}; // 3x3 medians [ch][row][col]
     word w;
+    unsigned columns; // window columns processed for this output
     auto store = [&](int v, int u) {
       win[0][v][u] = w.uc[0];
       win[1][v][u] = w.uc[1];
@@ -48,6 +53,7 @@ struct MMFilter : public sc_module {
     while (true) {
       w.uint = i_pixel.read();
       if (w.uc[3]) {
+        columns = WIN;
         // new window: 25 pixels, 9 medians
         for (int v = 0; v < WIN; ++v)
           for (int u = 0; u < WIN; ++u) {
@@ -59,6 +65,7 @@ struct MMFilter : public sc_module {
             for (int u = 0; u < MASK_X; ++u)
               med[c][v][u] = median3x3(win[c], v, u);
       } else {
+        columns = 1;
         // window moved right: shift buffers, 5 new pixels, 3 new medians
         for (int c = 0; c < 3; ++c) {
           for (int v = 0; v < WIN; ++v)
@@ -82,15 +89,16 @@ struct MMFilter : public sc_module {
       result.uc[1] = mean3x3(med[1]);
       result.uc[2] = mean3x3(med[2]);
       result.uc[3] = 0;
-      wait(FILTER_LATENCY * CLOCK_PERIOD, SC_NS); // computation time
+      wait(columns * latency * CLOCK_PERIOD, SC_NS); // computation time
       o_result.write(result.uint);
     }
   }
 
   void blocking_transport(tlm::tlm_generic_payload &payload,
                           sc_core::sc_time &delay) {
-    wait(delay);
-    delay = SC_ZERO_TIME;
+    // The initiator's local time offset (delay) is left untouched: upstream
+    // riscv-vp asserts that a target never decreases it. With the default
+    // 10 ns TLM quantum this is at most one cycle off when a FIFO blocks.
     sc_dt::uint64 addr = payload.get_address();
     unsigned char *data_ptr = payload.get_data_ptr();
     unsigned int len = payload.get_data_length();

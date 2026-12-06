@@ -3,3 +3,5 @@ riscv-vp/sw/basic-mm/lena_std_noise_out.bmp
 riscv-vp/sw/basic-mm/host_test/host_test
 *.exe
 __pycache__/
+riscv-vp/sw/basic-mm/build-*/
+riscv-vp-upstream/
